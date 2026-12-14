@@ -1,0 +1,272 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\renewcommand{\tablename}{Tabla}\renewcommand{\figurename}{Figura}
+\usepackage{lmodern}
+\usepackage[margin=2.2cm]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{hyperref}
+\usepackage{enumitem}
+\usepackage{caption}
+\usepackage{subcaption}
+\usepackage{xcolor}
+\usepackage{microtype}
+\captionsetup{figurename=Figura,tablename=Tabla}
+\hypersetup{colorlinks=true,linkcolor=black,urlcolor=blue!60!black}
+\setlist{nosep,leftmargin=1.3em}
+\captionsetup{font=small,labelfont=bf}
+\setlength{\parskip}{3pt}
+\graphicspath{{../results/}}
+
+\begin{document}
+
+\noindent{\large\textbf{Actividad 2. Planificación multiobjetivo de rutas de drones en entornos urbanos}}\\[4pt]
+\textbf{Nombre y apellidos:} Cristina Cañadas Gómez-Limón \hfill \textbf{Fecha de entrega:} 13/12/2026\\
+\textbf{Repositorio:} \url{https://github.com/Rosten1805/drone-routing-mo} \hfill (código, README y \textit{dataset})
+\vspace{4pt}\hrule\vspace{6pt}
+
+\section{Introducción}
+
+Planificar la ruta de un dron de reparto en una ciudad no es simplemente buscar el camino más corto. La ruta
+más corta puede pasar justo por encima de un colegio, obligar a recargar tres veces o, directamente, atravesar
+un espacio aéreo prohibido. En la práctica hay varios criterios en tensión y ninguno puede sacrificarse del todo,
+así que lo que necesita quien opera la flota no es \emph{una} solución, sino el abanico de compromisos
+razonables entre los que elegir: la frontera de Pareto.
+
+En este trabajo modelo el problema como un circuito hamiltoniano sobre un grafo dirigido con pesos vectoriales,
+con tres objetivos (distancia, riesgo acumulado y número de recargas) y restricciones geométricas
+(zonas \textit{no-fly} poligonales). A partir de ahí comparo tres enfoques de naturaleza muy distinta:
+un \textit{Branch-and-Bound} que garantiza optimalidad mientras el tamaño lo permite, una heurística
+geométrica que construye rutas en milisegundos y una metaheurística aleatorizada (recocido simulado
+multiobjetivo) que intenta quedarse con lo mejor de ambos mundos. La pregunta de fondo es sencilla:
+\emph{¿cuánto tiempo hay que pagar por cada punto de calidad de la frontera?}
+
+\section{Modelado formal}
+
+\textbf{Grafo.} Sea $V=\{0\}\cup T\cup S$, donde $0$ es el \textit{hub}, $T=\{1,\dots,N\}$ los destinos
+y $S$ las estaciones de recarga. Sobre $V$ se define el grafo dirigido completo $G=(V,A)$ y cada arco
+$(i,j)\in A$ lleva un peso vectorial
+\[
+w_{ij}=\langle d_{ij},\; r_{ij},\; e_{ij}\rangle .
+\]
+
+\begin{itemize}
+\item \textbf{Distancia $d_{ij}$.} Si el segmento $\overline{p_ip_j}$ no invade ningún polígono prohibido,
+es la distancia euclídea. Si lo invade, se sustituye por la \emph{geodésica} que rodea los obstáculos,
+calculada con Dijkstra sobre el grafo de visibilidad (vértices de interés más esquinas de los polígonos
+inflados 50\,m como margen de seguridad). Así, \emph{todo} arco de $G$ es factible por construcción.
+\item \textbf{Riesgo $r_{ij}$.} Integral de línea de una densidad de riesgo urbano modelada como suma de
+gaussianas (colegios, hospitales, zonas concurridas):
+$r_{ij}=\int_{\gamma_{ij}}\rho(x)\,ds$, con $\rho(x)=\sum_k \omega_k\exp\!\big(-\|x-c_k\|^2/2\sigma_k^2\big)$,
+aproximada por la regla del punto medio con pasos de 100\,m.
+\item \textbf{Consumo $e_{ij}$.} $e_{ij}=\sum_{\text{tramos}} L\cdot\epsilon\,(1-\hat u\cdot\vec w)$, con
+$\epsilon=20$\,Wh/km y un viento constante $\vec w$ ($\|\vec w\|=0{,}2$). Volar contra el viento cuesta
+más que a favor, por lo que $e_{ij}\neq e_{ji}$: de ahí que el grafo sea dirigido.
+\end{itemize}
+
+\textbf{Solución y decodificación.} Una solución es una permutación $\pi$ de $T$; el circuito es
+$0\to\pi_1\to\dots\to\pi_N\to0$. Un decodificador determinista recorre el circuito con batería $b$
+(capacidad $B$) y, antes de cada tramo $u\to v$, comprueba que al llegar a $v$ quedará energía para alcanzar
+alguna estación ($b-e_{uv}\ge \min_{s\in S}e_{vs}$). Si no es así, intercala la estación $s$ factible que
+minimiza el desvío $d_{us}+d_{sv}$ y repone la batería. Este diseño tiene una ventaja práctica: cualquier
+permutación es factible y los tres algoritmos comparten exactamente la misma evaluación.
+
+\textbf{Problema.} Minimizar simultáneamente
+\[
+F(\pi)=\Big(f_1,f_2,f_3\Big)=\Big(\textstyle\sum d,\;\sum r,\;\#\text{recargas}\Big)
+\]
+Una solución $\pi$ domina a $\pi'$ si no es peor en ningún objetivo y es estrictamente mejor en alguno. El
+conjunto de soluciones no dominadas es la frontera de Pareto $\mathcal P^\ast$. Como el TSP (caso particular
+con un solo objetivo) ya es NP-difícil, buscar $\mathcal P^\ast$ completa en instancias medianas no es
+realista y tiene sentido aproximarla.
+
+\section{Descripción de los algoritmos}
+
+\subsection*{A. Branch-and-Bound escalarizado (\texttt{exact\_bb/})}
+
+Un B\&B que poda por dominancia directa en tres objetivos poda poquísimo: casi cualquier prefijo es
+incomparable con alguna solución del archivo. Por eso descompongo el problema con 14 vectores de pesos
+$\lambda$ sobre el símplex (paso 0,25) y para cada uno resuelvo \emph{exactamente}
+$\min\;\lambda_1 f_1/s_1+\lambda_2 f_2/s_2+\lambda_3 f_3/s_3$, donde $s_k$ son escalas de normalización.
+Cada óptimo es un punto Pareto-óptimo soportado; además, cada hoja completa visitada pasa por un archivo
+de Pareto, lo que recupera también puntos no soportados.
+
+\begin{itemize}
+\item \textbf{Ramificación:} búsqueda en profundidad sobre el siguiente destino, en orden de coste creciente
+y con el estado de batería propagado para aplicar el decodificador de forma incremental.
+\item \textbf{Cota superior heurística:} la mejor solución del archivo para ese $\lambda$, o vecino más
+cercano + 2-opt con la misma escalarización. Empezar con una buena cota es lo que hace viable la poda.
+\item \textbf{Cota inferior:} $g(\text{prefijo})+\max\big(\sum_{x\in\{u\}\cup U}\min_{out}(x),
+\sum_{y\in U\cup\{0\}}\min_{in}(y)\big)+\tfrac{\lambda_3}{s_3}\big\lceil(E_{\min}(U)-b)/B\big\rceil^{+}$.
+Los mínimos incluyen las estaciones porque el riesgo no cumple la desigualdad triangular; el último término
+acota las recargas pendientes, ya que cada recarga repone como mucho $B$.
+\end{itemize}
+
+He validado la exactitud comparando con fuerza bruta en una subinstancia de 8 destinos ($8!$ permutaciones):
+mismo óptimo, explorando 30\,383 nodos de los 109\,601 que tiene el árbol completo. Complejidad en el peor caso: $O(N!)$ por
+cada $\lambda$, con memoria $O(N)$ por la recursión. Si se agota el presupuesto (30\,s repartidos entre los
+$\lambda$), devuelve la mejor solución encontrada y marca ese $\lambda$ como no certificado (\textit{anytime}).
+
+\subsection*{B. Heurística geométrica (\texttt{geo\_heuristic/})}
+
+Aquí la geometría computacional del tema 7 no es un accesorio sino el motor:
+\begin{enumerate}
+\item \textbf{Barrido angular:} se ordenan los destinos por ángulo polar respecto al hub y se prueban las $N$
+rotaciones en ambos sentidos ($2N$ circuitos, $O(N\log N)$ la ordenación).
+\item \textbf{Inserción desde la envolvente convexa:} cadena monótona de Andrew sobre $\{0\}\cup T$
+($O(N\log N)$) y después inserción del punto interior con menor incremento de coste escalarizado,
+$O(N^3)$, repetida para 44 vectores $\lambda$ (paso 0,125).
+\item \textbf{Desenredado:} un circuito euclídeo óptimo nunca se cruza a sí mismo. Con el test de
+intersección de segmentos (orientaciones de tres puntos) se detectan pares de tramos que se cortan y se
+deshace el cruce invirtiendo el subcamino (2-opt geométrico), $O(N^2)$ por ronda.
+\end{enumerate}
+Los tests de intersección también se usan en el preprocesado: un segmento está bloqueado si cruza
+propiamente alguna arista del polígono o si un punto interior cae dentro (\textit{ray casting}), lo que cubre
+las diagonales que unen vértices del propio polígono. El resultado se filtra por dominancia.
+
+\subsection*{C. Recocido simulado multiobjetivo, MOSA (\texttt{metaheuristic/})}
+
+Diez cadenas de recocido, cada una con un $\lambda$ distinto, para que cada cadena ``tire'' hacia una zona
+diferente de la frontera. El vecindario combina 2-opt (60\,\%), \textit{or-opt} de bloques de 1--3 destinos
+(25\,\%) e intercambio (15\,\%). La aceptación es de Metropolis, $P=\exp(-\Delta/T)$, con enfriamiento
+geométrico de $T_0=0{,}08$ a $T_f=5\cdot10^{-4}$ y un presupuesto de $6000\cdot N$ evaluaciones. Todo
+vecino se ofrece a un archivo de Pareto acotado a 40 soluciones; cuando se llena, se elimina la de menor
+\emph{crowding distance}, el criterio de diversidad de NSGA-II. Periódicamente una cadena se reinicia desde
+un miembro del archivo elegido por torneo de \textit{crowding}, para explorar las zonas menos pobladas.
+Coste: $O(I\cdot N\cdot|S|)$, con $I$ iteraciones, y memoria constante (archivo acotado).
+
+\section{\textit{Setup} experimental}
+
+\begin{itemize}
+\item \textbf{Instancias:} cuatro mapas de $20\times20$\,km generados con semilla fija
+($N=10,15,20,25$), con 3, 3, 4 y 5 polígonos \textit{no-fly} (convexos y no convexos), 3--4 estaciones,
+6 zonas sensibles y viento aleatorio. La capacidad de batería se ajusta para que cualquier tramo
+estación$\to$destino sea factible y para que un circuito razonable necesite entre 2 y 4 recargas: si nunca
+hiciera falta recargar, el tercer objetivo no aportaría nada.
+\item \textbf{Protocolo:} 5 réplicas por algoritmo e instancia (semillas 1--5) midiendo tiempo de pared;
+una ejecución adicional con \texttt{tracemalloc} para la memoria pico (no se mezcla con el tiempo porque
+lo infla). Límite del B\&B: 30\,s. Python 3, un núcleo.
+\item \textbf{Indicadores:} hipervolumen 2D sobre (distancia, riesgo), normalizado con el ideal y el nadir
+de la unión de todas las fronteras de la instancia y punto de referencia $(1{,}1;\,1{,}1)$ (máximo teórico
+1,21); diversidad como distancia euclídea media entre pares de soluciones con los tres objetivos
+normalizados a $[0,1]$. Las recargas se reportan como rango dentro de cada frontera.
+\end{itemize}
+
+\section{Resultados}
+
+\begin{table}[h]
+\centering\small
+\caption{Resumen (media $\pm$ desviación sobre 5 réplicas). $|F|$: tamaño medio de la frontera.}
+\label{tab:res}
+\begin{tabular}{llrrrccc}
+\toprule
+$N$ & Algoritmo & Tiempo (s) & Mem. (KiB) & $|F|$ & HV & Diversidad & Recargas\\
+\midrule
+10 & B\&B & $11{,}21\pm0{,}35$ & 29 & 7,0 & $\mathbf{1{,}029}$ & $0{,}747$ & 2--3\\
+   & Geométrica & $0{,}004$ & 12 & 1,0 & $0{,}483$ & -- & 3\\
+   & MOSA & $0{,}44\pm0{,}05$ & 6 & 8,2 & $1{,}028\pm0{,}002$ & $0{,}715\pm0{,}047$ & 2--3\\
+\midrule
+15 & B\&B & $30{,}0^{\dagger}$ & 52 & 6,0 & $0{,}983$ & $0{,}974\pm0{,}009$ & 3--4\\
+   & Geométrica & $0{,}012$ & 17 & 2,0 & $0{,}898$ & $0{,}770$ & 3\\
+   & MOSA & $0{,}83\pm0{,}04$ & 8 & 31,2 & $\mathbf{1{,}108}\pm0{,}001$ & $0{,}683\pm0{,}019$ & 3--4\\
+\midrule
+20 & B\&B & $30{,}0^{\dagger}$ & 78 & 6,4 & $0{,}683\pm0{,}006$ & $0{,}611\pm0{,}015$ & 2--3\\
+   & Geométrica & $0{,}022$ & 22 & 1,0 & $0{,}573$ & -- & 2\\
+   & MOSA & $1{,}21\pm0{,}07$ & 7 & 19,8 & $\mathbf{0{,}913}\pm0{,}039$ & $0{,}634\pm0{,}105$ & 2--3\\
+\midrule
+25 & B\&B & $30{,}0^{\dagger}$ & 112 & 5,0 & $0{,}995$ & $0{,}625$ & 3--4\\
+   & Geométrica & $0{,}046\pm0{,}006$ & 29 & 5,0 & $0{,}791$ & $0{,}555$ & 3\\
+   & MOSA & $1{,}68\pm0{,}04$ & 15 & 28,6 & $\mathbf{1{,}142}\pm0{,}004$ & $0{,}334\pm0{,}092$ & 3--5\\
+\bottomrule
+\end{tabular}\\[2pt]
+{\footnotesize $^{\dagger}$Alcanza el límite de tiempo; ningún $\lambda$ certificado. En $N=10$ los 14 $\lambda$
+se certifican óptimos. Desviaciones nulas omitidas.}
+\end{table}
+
+\begin{figure}[tbp]
+\centering
+\begin{subfigure}{0.49\textwidth}\includegraphics[width=\linewidth]{fig_time.png}
+\caption{Tiempo medio frente a $N$ (escala logarítmica).}\end{subfigure}\hfill
+\begin{subfigure}{0.49\textwidth}\includegraphics[width=\linewidth]{fig_hv.png}
+\caption{Hipervolumen normalizado (media $\pm$ desviación).}\end{subfigure}\\[4pt]
+\begin{subfigure}{0.49\textwidth}\includegraphics[width=\linewidth]{fig_div.png}
+\caption{Diversidad: distancia media entre soluciones.}\end{subfigure}\hfill
+\begin{subfigure}{0.49\textwidth}\includegraphics[width=\linewidth]{fig_recharges.png}
+\caption{Distancia frente a recargas en $N=25$.}\end{subfigure}
+\caption{Coste computacional y calidad de las fronteras.}
+\label{fig:metrics}
+\end{figure}
+
+\begin{figure}[tbp]
+\centering
+\begin{minipage}{0.57\textwidth}\includegraphics[width=\linewidth]{fig_fronts.png}\end{minipage}\hfill
+\begin{minipage}{0.41\textwidth}\includegraphics[width=\linewidth]{fig_map.png}\end{minipage}
+\caption{Izquierda: unión de las fronteras de las 5 réplicas en el plano distancia--riesgo. Derecha: ruta
+de compromiso de MOSA en $N=25$ (la más cercana al punto ideal), con las geodésicas que rodean las zonas
+\textit{no-fly} y el mapa de riesgo de fondo.}
+\label{fig:fronts}
+\end{figure}
+
+
+\section{Discusión}
+
+\textbf{El precio de la exactitud.} Con $N=10$ el B\&B certifica los 14 subproblemas en unos 11\,s, tras
+explorar 3,5 millones de nodos. Esa frontera es la referencia exacta para los puntos soportados, y lo
+interesante es que MOSA la alcanza prácticamente entera (HV 1,028 frente a 1,029) en 0,44\,s, es decir,
+unas 25 veces más rápido. A partir de $N=15$ el B\&B choca contra el límite en todos los casos y ningún
+$\lambda$ llega a certificarse: la cota basada en mínimos de entrada y salida es correcta pero demasiado
+optimista para podar un árbol que crece como $N!$. El B\&B se convierte entonces en una búsqueda
+\textit{anytime} guiada por cotas, honesta pero claramente inferior a MOSA (en $N=20$, 0,68 frente a 0,91
+de hipervolumen).
+
+\textbf{La heurística geométrica: rapidísima y estrecha.} Es entre 36 y 2800 veces más rápida que los otros dos métodos
+y sus rutas son razonables: en $N=15$ su mejor ruta en distancia queda a menos de 0,5\,km de la mejor
+conocida. El desenredado corrige entre el 10\,\% y el 50\,\% de las construcciones (más en las instancias pequeñas), lo que
+confirma que barrido e inserción producen cruces con frecuencia. El problema es la diversidad: al construir
+rutas ``de forma'' parecida, casi todas acaban dominándose entre sí y la frontera se queda en 1--5 puntos.
+Además, como el criterio geométrico es esencialmente de distancia, apenas explora la región de bajo riesgo.
+Su papel natural es el de generador de soluciones semilla o de respuesta de emergencia, no el de
+aproximador de la frontera.
+
+\textbf{MOSA: el mejor compromiso, con matices.} Gana en hipervolumen de $N=15$ en adelante y su
+variabilidad entre réplicas es muy baja ($\sigma\le0{,}004$) salvo en $N=20$ ($\sigma=0{,}039$), la
+instancia con más polígonos y en la que el riesgo cambia de forma más brusca. Su diversidad baja en
+$N=25$ (0,33) no indica un problema de cobertura, sino que la frontera de MOSA es densa: muchos puntos
+juntos a lo largo de la curva reducen la distancia media entre pares. Por eso no conviene leer la diversidad
+de forma aislada: el B\&B tiene diversidad más alta con muchos menos puntos, simplemente porque están
+más separados. Es la razón por la que la combino con el hipervolumen.
+
+\textbf{\textit{Trade-offs} entre objetivos.} Las fronteras (figura~\ref{fig:fronts}) muestran un codo
+claro: reducir el riesgo en torno a un 30\,\% cuesta solo un 9--10\,\% más de distancia, pero apurar los
+últimos puntos de riesgo se paga muy caro (en $N=25$, pasar de un riesgo de 12 a 11 exige ir de unos 100 a 128\,km). Las recargas
+se comportan de forma escalonada: rutas de igual longitud pueden necesitar una recarga más o menos según
+el orden respecto al viento y a las estaciones (figura~\ref{fig:metrics}d), lo que justifica tratarlas como
+un objetivo propio y no como un coste más.
+
+\textbf{Memoria.} Ningún método es exigente: el B\&B crece linealmente con $N$ (29 a 112\,KiB) por la pila
+y las listas de sucesores ordenadas; MOSA se mantiene casi constante gracias al archivo acotado.
+
+\textbf{Limitaciones.} El viento es constante y el riesgo, estático; el desenredado usa segmentos rectos
+aunque algunos tramos reales sean geodésicas; y el hipervolumen se mide en 2D. Mejoras naturales serían
+una cota más fuerte para el B\&B (1-árbol de Held--Karp), sembrar MOSA con la heurística geométrica e
+implementar el núcleo de evaluación en un lenguaje compilado.
+
+\section{Conclusiones}
+
+El experimento confirma lo que la teoría anticipa, pero con matices útiles. La exactitud tiene un horizonte
+muy corto: en torno a $N=10$ el B\&B es viable y sirve como vara de medir; más allá, pagar 30\,s no garantiza
+nada. La heurística geométrica demuestra lo potentes que son los tests de intersección y visibilidad para
+obtener rutas factibles en milisegundos, pero por sí sola no describe bien el abanico de compromisos. El
+recocido multiobjetivo con archivo tipo NSGA-II es el que ofrece la mejor relación calidad/tiempo: alcanza
+la frontera exacta donde esta se conoce y es el mejor en hipervolumen en el resto, con una variabilidad
+estocástica baja.
+
+Para un sistema real, la arquitectura que propondría es híbrida: geometría para garantizar factibilidad
+y dar una primera respuesta inmediata, MOSA para construir la frontera en uno o dos segundos y B\&B solo para
+validar en instancias pequeñas o en subproblemas concretos. Al final, lo valioso para quien opera la flota
+no es una ruta ``óptima'', sino poder ver con claridad cuánto riesgo se quita a cambio de cada kilómetro
+extra.
+
+\end{document}
